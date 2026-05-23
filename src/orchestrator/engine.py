@@ -1,6 +1,7 @@
 """Orchestration Engine — Core execution and coordination logic."""
 
 import asyncio
+import contextvars
 import logging
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional
@@ -9,6 +10,16 @@ from src.agent import AgentRegistry, AgentStatus
 from src.orchestrator.scheduler import TaskScheduler
 
 logger = logging.getLogger(__name__)
+
+# Context variables that carry per-task identity through nested agent calls.
+# Using ContextVar means each asyncio Task (and its sub-calls) gets an
+# isolated copy; mutations in nested calls cannot leak to the parent.
+current_task_id: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "current_task_id", default=None
+)
+current_agent_id: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "current_agent_id", default=None
+)
 
 
 class OrchestrationEngine:
@@ -35,7 +46,11 @@ class OrchestrationEngine:
         while self._running:
             task = await self.scheduler.dequeue()
             if task:
-                asyncio.create_task(self._execute_task(task))
+                # Each task runs in its own context copy so context-variable
+                # mutations (e.g. current_task_id / current_agent_id) from one
+                # task cannot bleed into sibling or parent tasks.
+                ctx = contextvars.copy_context()
+                asyncio.create_task(ctx.run(self._execute_task, task))
             await asyncio.sleep(0.1)
 
     def stop(self) -> None:
@@ -45,12 +60,18 @@ class OrchestrationEngine:
     async def _execute_task(self, task: Dict[str, Any]) -> None:
         task_id = task["id"]
         agent_id = task["target_agent"]
-        logger.info(f"Executing task {task_id} on agent {agent_id}")
 
-        for hook in self._hooks["pre_execute"]:
-            await hook(task)
-
+        # Bind context variables for this task.  The tokens allow us to restore
+        # the previous values if _execute_task is ever called recursively (nested
+        # agent dispatch), guaranteeing the outer caller's context is unaffected.
+        tok_task = current_task_id.set(task_id)
+        tok_agent = current_agent_id.set(agent_id)
         try:
+            logger.info(f"Executing task {task_id} on agent {agent_id}")
+
+            for hook in self._hooks["pre_execute"]:
+                await hook(task)
+
             agent = self.registry.get(agent_id)
             if not agent:
                 raise ValueError(f"Agent {agent_id} not found")
@@ -71,17 +92,31 @@ class OrchestrationEngine:
             logger.error(f"Task {task_id} failed: {e}")
             for hook in self._hooks["on_error"]:
                 await hook(task, e)
+        finally:
+            # Restore outer context — critical for nested agent dispatch where
+            # the outer coroutine must see its own task_id / agent_id again.
+            current_task_id.reset(tok_task)
+            current_agent_id.reset(tok_agent)
 
     async def _run_agent_task(self, agent: Dict, task: Dict) -> Any:
         loop = asyncio.get_event_loop()
+        # Snapshot current context so the thread inherits task/agent vars but
+        # cannot pollute the event-loop context with its own mutations.
+        ctx = contextvars.copy_context()
         return await loop.run_in_executor(
             self.executor,
+            ctx.run,
             self._execute_in_thread,
             agent,
             task,
         )
 
     def _execute_in_thread(self, agent: Dict, task: Dict) -> Any:
+        # current_task_id and current_agent_id are readable here because
+        # run_in_executor propagates the context snapshot from the caller.
+        tid = current_task_id.get()
+        aid = current_agent_id.get()
+        logger.debug("Thread executing task %s for agent %s", tid, aid)
         return {"status": "completed", "output": f"Task {task['id']} processed by {agent['name']}"}
 
 # 2019-04-24T14:55:39 update
