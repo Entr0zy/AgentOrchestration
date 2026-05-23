@@ -3,7 +3,7 @@
 import asyncio
 import heapq
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 from uuid import uuid4
 
 
@@ -33,7 +33,9 @@ class PriorityQueue:
 class TaskScheduler:
     def __init__(self):
         self._queues: Dict[str, PriorityQueue] = {}
-        self._scheduled: Dict[str, float] = {}
+        # Maps task_id -> (ready_at: float, task: Dict, queue: str, priority: int)
+        # Delayed tasks live here exclusively until ready_at is reached.
+        self._scheduled: Dict[str, Tuple[float, Dict, str, int]] = {}
         self._in_flight: Dict[str, Dict] = {}
         self._max_retries = 3
 
@@ -49,18 +51,46 @@ class TaskScheduler:
         return task_id
 
     def schedule(self, task: Dict, delay: float, queue: str = "default", priority: int = 0) -> str:
+        """Schedule a task to become ready after *delay* seconds.
+
+        The task is stored in the delayed-jobs registry and does NOT appear in
+        any ready-scan queue until its ``ready_at`` time has elapsed.  This
+        prevents delayed tasks from being picked up prematurely by workers.
+        """
         task_id = str(uuid4())
         task["id"] = task_id
-        self._scheduled[task_id] = time.time() + delay
+        ready_at = time.time() + delay
+        # Store the full task dict alongside its scheduling metadata so it can
+        # be promoted to a ready queue once the delay has elapsed.
+        self._scheduled[task_id] = (ready_at, task, queue, priority)
         return task_id
 
-    async def dequeue(self, queue: str = "default", timeout: float = 1.0) -> Optional[Dict]:
+    def _promote_ready_tasks(self) -> None:
+        """Move any delayed tasks whose ready_at time has passed into the ready queue.
+
+        Called inside ``dequeue`` so that a single atomic point-in-time check
+        separates delayed jobs from the ready-scan — no delayed task leaks into
+        the priority queues before it is eligible.
+        """
         now = time.time()
-        expired = [tid for tid, t in self._scheduled.items() if t <= now]
-        for tid in expired:
-            task = self._scheduled.pop(tid)
-            if task:
-                self.enqueue(task, queue)
+        ready_ids = [
+            tid for tid, (ready_at, _task, _queue, _priority) in self._scheduled.items()
+            if ready_at <= now
+        ]
+        for tid in ready_ids:
+            ready_at, task, queue, priority = self._scheduled.pop(tid)
+            # Re-stamp enqueued_at so downstream consumers see accurate wait time
+            task["enqueued_at"] = time.time()
+            task["retries"] = 0
+            if queue not in self._queues:
+                self._queues[queue] = PriorityQueue()
+            self._queues[queue].push(task, priority)
+
+    async def dequeue(self, queue: str = "default", timeout: float = 1.0) -> Optional[Dict]:
+        # Promote delayed tasks that have become ready *before* scanning the
+        # ready queue.  This is the critical guard: delayed tasks never appear
+        # in the ready-scan until they are actually eligible.
+        self._promote_ready_tasks()
 
         if queue in self._queues and len(self._queues[queue]) > 0:
             task = self._queues[queue].pop()
@@ -119,7 +149,7 @@ class TaskScheduler:
 
 # 2020-12-09T08:09:33 update
 
-# 2021-01-07T08:20:36 update
+# 2021-01-07T08:20:35 update
 
 # 2021-10-02T15:23:16 update
 
@@ -131,7 +161,7 @@ class TaskScheduler:
 
 # 2022-03-01T16:39:54 update
 
-# 2022-05-26T13:43:07 update
+# 2022-05-26T13:49:23 update
 
 # 2022-06-02T10:50:58 update
 
@@ -147,7 +177,7 @@ class TaskScheduler:
 
 # 2022-12-22T13:21:12 update
 
-# 2022-12-26T12:24:50 update
+# 2022-12-26T12:24:42 update
 
 # 2023-03-09T08:09:55 update
 
