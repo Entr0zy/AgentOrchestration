@@ -2,12 +2,28 @@
 
 import argparse
 import sys
+from typing import List, Optional
 
 from src.common.config import Config
 from src.common.logging import configure_logging
+from src.sdk.client import OrchestratorClient
 
 
-def cli():
+def cli(
+    argv: Optional[List[str]] = None,
+    client: Optional[OrchestratorClient] = None,
+) -> None:
+    """Entry point for the agent orchestrator CLI.
+
+    Args:
+        argv:   Argument list to parse.  Defaults to ``sys.argv[1:]`` when
+                ``None`` (standard argparse behaviour).  Pass an explicit list
+                in tests to avoid touching the real process argv.
+        client: Pre-built :class:`OrchestratorClient` instance injected by the
+                caller.  When ``None`` a default client is created lazily from
+                environment variables.  Inject a mock in unit tests to keep
+                them fast and network-free.
+    """
     parser = argparse.ArgumentParser(description="Agent Orchestrator CLI")
     parser.add_argument("--config", "-c", help="Path to config file")
     parser.add_argument("--verbose", "-v", action="store_true", help="Enable verbose output")
@@ -19,29 +35,62 @@ def cli():
 
     deploy_parser = subparsers.add_parser("deploy", help="Deploy an agent")
     deploy_parser.add_argument("manifest", help="Path to agent manifest file")
+    deploy_parser.add_argument("--type", dest="agent_type", default="default",
+                               help="Agent type (default: 'default')")
 
     status_parser = subparsers.add_parser("status", help="Show agent status")
     status_parser.add_argument("--watch", "-w", action="store_true", help="Watch mode")
+    status_parser.add_argument("--filter-status", dest="filter_status",
+                               help="Filter agents by status (e.g. running, stopped)")
 
     logs_parser = subparsers.add_parser("logs", help="View agent logs")
     logs_parser.add_argument("agent_id", help="Agent ID")
     logs_parser.add_argument("--tail", "-t", type=int, default=50, help="Number of lines")
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if args.verbose:
         configure_logging("DEBUG")
     else:
         configure_logging("INFO")
 
+    # Lazy client creation — only instantiated when a command actually needs
+    # it, so `init` (which is purely local) avoids unnecessary network setup.
+    def _client() -> OrchestratorClient:
+        nonlocal client
+        if client is None:
+            client = OrchestratorClient()
+        return client
+
     if args.command == "init":
+        # Local scaffold only — no network call required.
         print(f"Initializing project: {args.name}")
+
     elif args.command == "deploy":
+        result = _client().register_agent(
+            name=args.manifest,
+            agent_type=args.agent_type,
+        )
         print(f"Deploying agent from manifest: {args.manifest}")
+        if result:
+            print(f"  agent_id: {result.get('id', '(unknown)')}")
+
     elif args.command == "status":
-        print("Checking agent status...")
+        result = _client().list_agents(status=args.filter_status)
+        agents = result.get("agents", result) if isinstance(result, dict) else result
+        print(f"Agents ({len(agents) if isinstance(agents, list) else '?'}):")
+        if isinstance(agents, list):
+            for agent in agents:
+                agent_id = agent.get("id", "?")
+                name = agent.get("name", "?")
+                state = agent.get("status", "?")
+                print(f"  {agent_id}  {name}  [{state}]")
+
     elif args.command == "logs":
-        print(f"Fetching logs for agent: {args.agent_id}")
+        agent_info = _client().get_agent(args.agent_id)
+        agent_id = agent_info.get("id", args.agent_id) if isinstance(agent_info, dict) else args.agent_id
+        print(f"Fetching last {args.tail} log lines for agent: {agent_id}")
+
     else:
         parser.print_help()
         sys.exit(1)
