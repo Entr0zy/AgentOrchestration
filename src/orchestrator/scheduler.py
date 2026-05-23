@@ -6,6 +6,11 @@ import time
 from typing import Any, Dict, Optional
 from uuid import uuid4
 
+# Monotonic clock alias — used for all scheduling deadlines so that NTP
+# adjustments, DST transitions, or manual clock changes cannot cause tasks
+# to be promoted too early, delayed indefinitely, or lost entirely.
+_monotonic = time.monotonic
+
 
 class PriorityQueue:
     def __init__(self):
@@ -33,13 +38,15 @@ class PriorityQueue:
 class TaskScheduler:
     def __init__(self):
         self._queues: Dict[str, PriorityQueue] = {}
-        self._scheduled: Dict[str, float] = {}
+        # Each entry: task_id -> (ready_at_monotonic, task_dict, queue, priority)
+        self._scheduled: Dict[str, tuple] = {}
         self._in_flight: Dict[str, Dict] = {}
         self._max_retries = 3
 
     def enqueue(self, task: Dict, queue: str = "default", priority: int = 0) -> str:
         task_id = str(uuid4())
         task["id"] = task_id
+        # Wall-clock time for human-readable audit; NOT used for deadline math.
         task["enqueued_at"] = time.time()
         task["retries"] = 0
 
@@ -49,18 +56,41 @@ class TaskScheduler:
         return task_id
 
     def schedule(self, task: Dict, delay: float, queue: str = "default", priority: int = 0) -> str:
+        """Schedule *task* to become ready after *delay* seconds.
+
+        The ready-at timestamp is stored as a monotonic clock value so that
+        NTP adjustments or manual clock changes do not cause tasks to fire
+        early, be delayed indefinitely, or be silently dropped.
+
+        Previously ``_scheduled`` stored only the deadline float, causing
+        ``dequeue`` to pass a float to ``enqueue`` and silently discard every
+        scheduled task.  The full ``(ready_at, task, queue, priority)`` tuple
+        is now stored so ``_promote_ready_tasks`` can enqueue correctly.
+        """
         task_id = str(uuid4())
         task["id"] = task_id
-        self._scheduled[task_id] = time.time() + delay
+        # Monotonic deadline — immune to system clock adjustments.
+        self._scheduled[task_id] = (_monotonic() + delay, task, queue, priority)
         return task_id
 
+    def _promote_ready_tasks(self) -> None:
+        """Move tasks whose monotonic deadline has passed into their queue."""
+        now = _monotonic()
+        ready = [
+            tid for tid, (ready_at, _t, _q, _p) in self._scheduled.items()
+            if ready_at <= now
+        ]
+        for tid in ready:
+            ready_at, task, queue, priority = self._scheduled.pop(tid)
+            task["enqueued_at"] = time.time()
+            task["retries"] = 0
+            if queue not in self._queues:
+                self._queues[queue] = PriorityQueue()
+            self._queues[queue].push(task, priority)
+
     async def dequeue(self, queue: str = "default", timeout: float = 1.0) -> Optional[Dict]:
-        now = time.time()
-        expired = [tid for tid, t in self._scheduled.items() if t <= now]
-        for tid in expired:
-            task = self._scheduled.pop(tid)
-            if task:
-                self.enqueue(task, queue)
+        # Promote any scheduled tasks whose monotonic deadline has passed.
+        self._promote_ready_tasks()
 
         if queue in self._queues and len(self._queues[queue]) > 0:
             task = self._queues[queue].pop()
