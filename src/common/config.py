@@ -17,10 +17,28 @@ class Config:
             self._data = json.load(f)
 
     def _load_env_overrides(self) -> None:
+        """Map ``AO_*`` environment variables onto the config data.
+
+        Mapping convention
+        ------------------
+        * A double-underscore (``__``) in the env-var name is treated as a
+          namespace/dot separator in the resulting key.
+        * A single underscore (``_``) is preserved as a literal underscore.
+
+        Examples::
+
+            AO_API_URL         -> api_url          (top-level, literal "_")
+            AO_DATABASE__HOST  -> database.host    (nested key)
+            AO_APP__API__KEY   -> app.api.key      (multi-level nesting)
+            AO_DB__API_KEY     -> db.api_key       (mixed: nested + literal "_")
+        """
         prefix = "AO_"
         for key, value in os.environ.items():
             if key.startswith(prefix):
-                config_key = key[len(prefix):].lower().replace("_", ".")
+                stripped = key[len(prefix):]
+                # Split on __ to get namespace segments; single _ stays intact.
+                segments = stripped.split("__")
+                config_key = ".".join(seg.lower() for seg in segments)
                 self._set_nested(config_key, value)
 
     def _set_nested(self, key: str, value: Any) -> None:
