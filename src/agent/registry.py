@@ -23,6 +23,10 @@ class AgentRegistry:
         self._index: Dict[str, List[str]] = {}
 
     def register(self, name: str, agent_type: str, config: Optional[Dict] = None) -> str:
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(
+                f"agent name must be a non-empty, non-whitespace-only string; got {name!r}"
+            )
         agent_id = str(uuid.uuid4())
         timestamp = time.time()
         self._agents[agent_id] = {
