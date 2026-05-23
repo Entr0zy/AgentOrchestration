@@ -3,11 +3,29 @@
 import os
 import signal
 import subprocess
+import sys
 import logging
 from enum import Enum
 from typing import Dict, Optional
 
 logger = logging.getLogger(__name__)
+
+_IS_WINDOWS = sys.platform.startswith("win")
+
+
+def _new_group_popen_kwargs() -> Dict:
+    """Popen kwargs that place the child in its own process group/session.
+
+    Putting the child in a dedicated group lets us signal the *entire* tree at
+    once on shutdown, so grandchildren spawned by the agent are not orphaned.
+    """
+    if _IS_WINDOWS:
+        # CREATE_NEW_PROCESS_GROUP lets us send CTRL_BREAK_EVENT to the group.
+        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        return {"creationflags": flags}
+    # POSIX: start_new_session=True calls setsid(), making the child a session
+    # and process-group leader whose pgid == pid.
+    return {"start_new_session": True}
 
 
 class RuntimeState(Enum):
@@ -40,6 +58,7 @@ class AgentRuntime:
                 env=process_env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                **_new_group_popen_kwargs(),
             )
             self._processes[agent_id] = proc
             self._states[agent_id] = RuntimeState.RUNNING
@@ -50,28 +69,76 @@ class AgentRuntime:
             logger.error(f"Failed to start agent {agent_id}: {e}")
             return False
 
+    def _signal_tree(self, proc: subprocess.Popen, sig: int) -> None:
+        """Send ``sig`` to the whole process group so children die with the parent.
+
+        Falls back to signalling the lone process if the group operation is
+        unavailable (e.g. the platform lacks killpg, or the group is already gone).
+        """
+        if _IS_WINDOWS:
+            # On Windows there is no killpg. A SIGTERM-equivalent maps to
+            # terminate(); anything stronger (our SIGKILL fallback) maps to
+            # kill(). CREATE_NEW_PROCESS_GROUP keeps the tree together so the
+            # forceful kill reaps children via OS handle cleanup.
+            sigkill = getattr(signal, "SIGKILL", None)
+            try:
+                if sigkill is not None and sig == sigkill:
+                    proc.kill()
+                else:
+                    proc.terminate()
+            except (ProcessLookupError, OSError) as exc:
+                logger.debug("signal_tree: process already gone: %s", exc)
+            return
+
+        try:
+            pgid = os.getpgid(proc.pid)
+            os.killpg(pgid, sig)
+        except (ProcessLookupError, PermissionError, OSError) as exc:
+            logger.debug("signal_tree: killpg failed (%s); signalling process directly", exc)
+            try:
+                proc.send_signal(sig)
+            except (ProcessLookupError, OSError) as exc2:
+                logger.debug("signal_tree: process already gone: %s", exc2)
+
     def stop(self, agent_id: str, timeout: int = 10) -> bool:
         proc = self._processes.get(agent_id)
         if not proc or proc.poll() is not None:
             return False
 
         self._states[agent_id] = RuntimeState.STOPPING
-        proc.send_signal(signal.SIGTERM)
+        # Graceful: SIGTERM the entire group.
+        self._signal_tree(proc, signal.SIGTERM)
         try:
             proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
+            # Forceful: SIGKILL the entire group so orphaned children are reaped.
+            kill_sig = getattr(signal, "SIGKILL", signal.SIGTERM)
+            logger.warning(
+                "Agent %s did not exit within %ss; force-killing process group",
+                agent_id, timeout,
+            )
+            self._signal_tree(proc, kill_sig)
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                logger.error("Agent %s process group did not terminate after force kill", agent_id)
 
         self._states[agent_id] = RuntimeState.STOPPED
         logger.info(f"Agent {agent_id} stopped")
         return True
 
+    # States that represent a deliberate, durable terminal outcome — an exited
+    # process in one of these states must NOT be reclassified as CRASHED.
+    _TERMINAL_STATES = frozenset({RuntimeState.STOPPING, RuntimeState.STOPPED})
+
     def get_state(self, agent_id: str) -> RuntimeState:
         proc = self._processes.get(agent_id)
-        if proc and proc.poll() is not None:
+        current = self._states.get(agent_id, RuntimeState.STOPPED)
+        if proc and proc.poll() is not None and current not in self._TERMINAL_STATES:
+            # Process exited and we did not ask it to stop -> it crashed.
             self._states[agent_id] = RuntimeState.CRASHED
-        return self._states.get(agent_id, RuntimeState.STOPPED)
+            current = RuntimeState.CRASHED
+        return current
 
     def is_running(self, agent_id: str) -> bool:
         proc = self._processes.get(agent_id)
