@@ -1,10 +1,18 @@
 """Agent Sandbox — Isolated execution environment for agents."""
 
+import logging
 import os
+import sys
 import tempfile
-import resource
 from typing import Dict, Optional
 from pathlib import Path
+
+try:
+    import resource as _resource
+except ImportError:
+    _resource = None  # type: ignore[assignment]
+
+logger = logging.getLogger(__name__)
 
 
 class ResourceLimits:
@@ -37,12 +45,27 @@ class AgentSandbox:
         return self._sandboxes.get(agent_id)
 
     def apply_limits(self, agent_id: str, limits: ResourceLimits) -> None:
+        if _resource is None:
+            logger.debug("apply_limits: resource module unavailable (non-Linux platform); skipping.")
+            return
         try:
-            resource.setrlimit(resource.RLIMIT_CPU, (limits.cpu_time, limits.cpu_time))
+            _resource.setrlimit(_resource.RLIMIT_CPU, (limits.cpu_time, limits.cpu_time))
+            logger.debug("agent %s: CPU limit set to %ds", agent_id, limits.cpu_time)
+        except (ValueError, _resource.error) as exc:
+            logger.warning("agent %s: failed to set CPU limit: %s", agent_id, exc)
+        try:
             mem_bytes = limits.memory_mb * 1024 * 1024
-            resource.setrlimit(resource.RLIMIT_AS, (mem_bytes, mem_bytes))
-        except (ValueError, resource.error) as e:
-            pass
+            _resource.setrlimit(_resource.RLIMIT_AS, (mem_bytes, mem_bytes))
+            logger.debug("agent %s: memory limit set to %dMB", agent_id, limits.memory_mb)
+        except (ValueError, _resource.error) as exc:
+            logger.warning("agent %s: failed to set memory limit: %s", agent_id, exc)
+        if hasattr(_resource, "RLIMIT_FSIZE"):
+            try:
+                disk_bytes = limits.disk_mb * 1024 * 1024
+                _resource.setrlimit(_resource.RLIMIT_FSIZE, (disk_bytes, disk_bytes))
+                logger.debug("agent %s: disk (FSIZE) limit set to %dMB", agent_id, limits.disk_mb)
+            except (ValueError, _resource.error) as exc:
+                logger.warning("agent %s: failed to set disk limit: %s", agent_id, exc)
 
     def cleanup_all(self) -> None:
         for agent_id in list(self._sandboxes.keys()):
