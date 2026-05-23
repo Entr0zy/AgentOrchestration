@@ -2,6 +2,7 @@
 
 import os
 import json
+from pathlib import Path
 from typing import Any, Dict, Optional
 
 
@@ -13,7 +14,8 @@ class Config:
         self._load_env_overrides()
 
     def load(self, path: str) -> None:
-        with open(path) as f:
+        resolved = Path(path).expanduser().resolve()
+        with resolved.open() as f:
             self._data = json.load(f)
 
     def _load_env_overrides(self) -> None:

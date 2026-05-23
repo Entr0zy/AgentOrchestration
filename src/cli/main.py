@@ -2,14 +2,15 @@
 
 import argparse
 import sys
+from pathlib import Path
 
 from src.common.config import Config
 from src.common.logging import configure_logging
 
 
-def cli():
+def cli(argv=None):
     parser = argparse.ArgumentParser(description="Agent Orchestrator CLI")
-    parser.add_argument("--config", "-c", help="Path to config file")
+    parser.add_argument("--config", "-c", help="Path to config file (~ and relative paths are expanded)")
     parser.add_argument("--verbose", "-v", action="store_true", help="Enable verbose output")
 
     subparsers = parser.add_subparsers(dest="command", help="Available commands")
@@ -27,12 +28,14 @@ def cli():
     logs_parser.add_argument("agent_id", help="Agent ID")
     logs_parser.add_argument("--tail", "-t", type=int, default=50, help="Number of lines")
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if args.verbose:
         configure_logging("DEBUG")
     else:
         configure_logging("INFO")
+
+    config = Config(args.config) if args.config else Config()
 
     if args.command == "init":
         print(f"Initializing project: {args.name}")
