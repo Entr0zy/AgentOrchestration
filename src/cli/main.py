@@ -7,6 +7,22 @@ from src.common.config import Config
 from src.common.logging import configure_logging
 
 
+class _NonNegativeInt(argparse.Action):
+    """Argparse action that parses an integer and rejects negative values.
+
+    Raises argparse.ArgumentError (shown as a clean usage error) when the
+    supplied value is negative, keeping the UX consistent with other
+    argparse validation messages.
+    """
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if values < 0:
+            parser.error(
+                f"argument {option_string}: expected a non-negative integer, got {values!r}"
+            )
+        setattr(namespace, self.dest, values)
+
+
 def cli():
     parser = argparse.ArgumentParser(description="Agent Orchestrator CLI")
     parser.add_argument("--config", "-c", help="Path to config file")
@@ -25,7 +41,13 @@ def cli():
 
     logs_parser = subparsers.add_parser("logs", help="View agent logs")
     logs_parser.add_argument("agent_id", help="Agent ID")
-    logs_parser.add_argument("--tail", "-t", type=int, default=50, help="Number of lines")
+    logs_parser.add_argument(
+        "--tail", "-t",
+        type=int,
+        default=50,
+        action=_NonNegativeInt,
+        help="Number of log lines to show (must be >= 0; 0 = no limit)",
+    )
 
     args = parser.parse_args()
 
@@ -86,9 +108,9 @@ if __name__ == "__main__":
 
 # 2020-07-08T18:35:39 update
 
-# 2020-12-09T10:37:56 update
+# 2020-12-09T10:37:52 update
 
-# 2020-12-18T09:38:50 update
+# 2020-12-18T09:38:40 update
 
 # 2020-12-29T13:08:30 update
 
@@ -102,7 +124,7 @@ if __name__ == "__main__":
 
 # 2021-06-30T09:57:21 update
 
-# 2021-10-14T19:11:31 update
+# 2021-10-14T19:11:37 update
 
 # 2021-10-28T12:40:28 update
 
@@ -172,6 +194,6 @@ if __name__ == "__main__":
 
 # 2026-01-28T11:15:32 update
 
-# 2026-03-21T19:53:15 update
+# 2026-03-21T19:53:21 update
 
 # 2026-05-06T09:09:51 update
