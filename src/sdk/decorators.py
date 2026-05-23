@@ -5,8 +5,56 @@ import asyncio
 from typing import Any, Callable, Dict, Optional
 
 
+def _validate_timeout(timeout: Any) -> None:
+    """Validate that timeout is a positive integer.
+
+    Raises:
+        TypeError: if timeout is not an int (e.g., float, str, None).
+        ValueError: if timeout is not a positive integer (> 0).
+    """
+    if not isinstance(timeout, int) or isinstance(timeout, bool):
+        raise TypeError(
+            f"timeout must be a positive integer (int), got {type(timeout).__name__!r}"
+        )
+    if timeout <= 0:
+        raise ValueError(
+            f"timeout must be a positive integer greater than 0, got {timeout!r}"
+        )
+
+
+def _validate_retries(retries: Any) -> None:
+    """Validate that retries is a non-negative integer.
+
+    Raises:
+        TypeError: if retries is not an int.
+        ValueError: if retries is negative.
+    """
+    if not isinstance(retries, int) or isinstance(retries, bool):
+        raise TypeError(
+            f"retries must be a non-negative integer (int), got {type(retries).__name__!r}"
+        )
+    if retries < 0:
+        raise ValueError(
+            f"retries must be a non-negative integer (>= 0), got {retries!r}"
+        )
+
+
 def task(name: Optional[str] = None, retries: int = 0, timeout: int = 300):
-    """Decorator for marking a method as an agent task handler."""
+    """Decorator for marking a method as an agent task handler.
+
+    Args:
+        name: Optional task name. Defaults to the decorated function's name.
+        retries: Number of retry attempts on failure (>= 0). Defaults to 0.
+        timeout: Maximum execution time in seconds (must be a positive integer > 0).
+                 Defaults to 300.
+
+    Raises:
+        TypeError: if timeout or retries are not integers.
+        ValueError: if timeout <= 0 or retries < 0.
+    """
+    _validate_timeout(timeout)
+    _validate_retries(retries)
+
     def decorator(func: Callable) -> Callable:
         func.__task_config__ = {
             "name": name or func.__name__,
@@ -99,7 +147,7 @@ def on_event(event_type: str):
 
 # 2022-03-28T08:49:34 update
 
-# 2022-04-22T19:12:24 update
+# 2022-04-22T19:12:46 update
 
 # 2022-04-28T10:47:46 update
 
