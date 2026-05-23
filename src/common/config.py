@@ -50,6 +50,47 @@ class Config:
     def to_dict(self) -> Dict:
         return self._data
 
+    # Patterns whose values are replaced with "***REDACTED***" in diagnostic
+    # output.  Matching is case-insensitive and applied to the *final* key
+    # segment (i.e. the leaf key inside a nested dict).
+    _SENSITIVE_SUFFIXES = (
+        "key", "secret", "token", "password", "passwd", "pass",
+        "credential", "credentials", "auth", "private", "cert",
+        "apikey", "api_key",
+    )
+
+    _REDACTED = "***REDACTED***"
+
+    def to_redacted_dict(self) -> Dict:
+        """Return a deep copy of the config with sensitive values masked.
+
+        Any leaf key whose name (case-insensitive) ends with one of the
+        known-sensitive suffixes (``key``, ``secret``, ``token``,
+        ``password``, ``credential``, ``auth``, ``private``, ``cert``,
+        ``api_key``, …) is replaced with ``'***REDACTED***'``.
+
+        Use this method for diagnostic output, logging, and health-check
+        endpoints.  The internal ``_data`` dict is never mutated.
+        """
+        return self._redact_recursive(self._data)
+
+    def _redact_recursive(self, node: Any) -> Any:
+        """Recursively copy *node*, redacting sensitive leaf keys."""
+        if not isinstance(node, dict):
+            return node
+
+        out: Dict[str, Any] = {}
+        for key, value in node.items():
+            key_lower = key.lower().replace("-", "_")
+            if isinstance(value, dict):
+                out[key] = self._redact_recursive(value)
+            elif any(key_lower == s or key_lower.endswith("_" + s)
+                     for s in self._SENSITIVE_SUFFIXES):
+                out[key] = self._REDACTED
+            else:
+                out[key] = value
+        return out
+
 # 2019-03-14T15:29:32 update
 
 # 2019-05-06T15:01:41 update
