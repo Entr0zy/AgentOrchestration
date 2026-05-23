@@ -1,8 +1,16 @@
 """Workflow Manager — Defines and executes multi-step agent workflows."""
 
+import logging
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional
 from uuid import uuid4
+
+logger = logging.getLogger(__name__)
+
+# Workflow-level terminal states — once a workflow reaches one of these it
+# must not be re-executed.  Re-execution would ignore compensation already
+# applied and could reintroduce the state the compensations removed.
+_TERMINAL_WORKFLOW_STATES = frozenset()  # populated after StepStatus is defined
 
 
 class StepStatus(Enum):
@@ -11,15 +19,45 @@ class StepStatus(Enum):
     COMPLETED = "completed"
     FAILED = "failed"
     SKIPPED = "skipped"
+    COMPENSATED = "compensated"  # step completed then rolled back
+
+
+# Terminal states that block re-execution of the whole workflow
+_TERMINAL_WORKFLOW_STATES = frozenset({
+    StepStatus.COMPLETED,
+    StepStatus.FAILED,
+})
 
 
 class WorkflowStep:
-    def __init__(self, name: str, handler: Callable, retries: int = 0, timeout: int = 300):
+    """A single step in a workflow, with optional compensating action.
+
+    Args:
+        name:       Human-readable step name.
+        handler:    Callable executed when the step runs.
+        retries:    Number of retry attempts on failure (default 0).
+        timeout:    Per-step timeout in seconds (default 300).
+        compensate: Optional callable invoked in *reverse* order when a
+                    *later* step fails.  Use it to undo side-effects
+                    (e.g. release a resource, roll back a database write).
+                    Compensation errors are logged as warnings and do not
+                    prevent other compensating actions from running.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        handler: Callable,
+        retries: int = 0,
+        timeout: int = 300,
+        compensate: Optional[Callable] = None,
+    ) -> None:
         self.id = str(uuid4())
         self.name = name
         self.handler = handler
         self.retries = retries
         self.timeout = timeout
+        self.compensate = compensate
         self.status = StepStatus.PENDING
         self.result: Any = None
         self.error: Optional[str] = None
@@ -62,21 +100,88 @@ class WorkflowManager:
         return self._workflows.pop(workflow_id, None) is not None
 
     def execute_workflow(self, workflow_id: str) -> bool:
+        """Execute all steps in the workflow sequentially.
+
+        On step failure:
+
+        1. **Compensate** — run each already-completed step's ``compensate``
+           callable in *reverse* order.  Compensation errors are logged as
+           warnings and do not halt the compensation sweep.
+        2. **Block downstream** — every step that has not yet started is
+           marked ``SKIPPED`` so they cannot be accidentally resumed.
+        3. **Re-execution guard** — once a workflow reaches ``COMPLETED`` or
+           ``FAILED`` it cannot be re-executed.  A second call returns
+           ``False`` immediately to prevent compensations from being applied
+           twice or successful steps from re-running with stale state.
+
+        Returns:
+            ``True`` if all steps completed successfully, ``False`` otherwise.
+        """
         workflow = self._workflows.get(workflow_id)
         if not workflow:
             return False
 
+        # Re-execution guard: terminal workflows must not re-run.
+        if workflow.status in _TERMINAL_WORKFLOW_STATES:
+            logger.warning(
+                "Workflow %r (%s) is already in terminal state %r; "
+                "re-execution blocked to preserve compensation integrity.",
+                workflow.name,
+                workflow_id,
+                workflow.status.value,
+            )
+            return False
+
         workflow.status = StepStatus.RUNNING
-        for step in workflow.steps:
+        completed_steps: List[WorkflowStep] = []
+
+        for i, step in enumerate(workflow.steps):
             step.status = StepStatus.RUNNING
             try:
                 result = step.handler()
                 step.result = result
                 step.status = StepStatus.COMPLETED
-            except Exception as e:
-                step.error = str(e)
+                completed_steps.append(step)
+            except Exception as exc:
+                step.error = str(exc)
                 step.status = StepStatus.FAILED
                 workflow.status = StepStatus.FAILED
+
+                logger.error(
+                    "Workflow %r step %r failed: %s — "
+                    "running compensating actions for %d completed step(s), "
+                    "blocking %d downstream step(s).",
+                    workflow.name,
+                    step.name,
+                    exc,
+                    len(completed_steps),
+                    len(workflow.steps) - i - 1,
+                )
+
+                # 1. Compensate completed steps in reverse order.
+                for done_step in reversed(completed_steps):
+                    if done_step.compensate is not None:
+                        try:
+                            done_step.compensate()
+                            done_step.status = StepStatus.COMPENSATED
+                            logger.info(
+                                "Compensated step %r in workflow %r.",
+                                done_step.name,
+                                workflow.name,
+                            )
+                        except Exception as comp_exc:
+                            logger.warning(
+                                "Compensation for step %r in workflow %r failed: %s",
+                                done_step.name,
+                                workflow.name,
+                                comp_exc,
+                            )
+
+                # 2. Block downstream: mark not-yet-started steps as SKIPPED.
+                for downstream_step in workflow.steps[i + 1:]:
+                    if downstream_step.status == StepStatus.PENDING:
+                        downstream_step.status = StepStatus.SKIPPED
+
                 return False
 
         workflow.status = StepStatus.COMPLETED
