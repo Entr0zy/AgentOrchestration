@@ -38,6 +38,23 @@ class MetricsCollector:
                 return duration
         return 0.0
 
+    def reset(self) -> None:
+        """Clear all collected metrics under the lock.
+
+        Safe to call from any thread.  Use between test cases or when a
+        short-lived agent finishes so that stale values from one run do not
+        pollute the next dashboard read or assertion.
+
+        In-flight timer start-times are also cleared; any ``stop_timer``
+        call after ``reset()`` for a previously started timer will be a
+        no-op for that timer name and return ``0.0``.
+        """
+        with self._lock:
+            self._counters.clear()
+            self._gauges.clear()
+            self._histograms.clear()
+            self._timers.clear()
+
     def snapshot(self) -> Dict:
         with self._lock:
             return {

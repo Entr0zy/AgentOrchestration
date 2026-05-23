@@ -1,10 +1,15 @@
 """Agent Sandbox — Isolated execution environment for agents."""
 
 import os
+import sys
 import tempfile
-import resource
 from typing import Dict, Optional
 from pathlib import Path
+
+try:
+    import resource as _resource
+except ImportError:
+    _resource = None  # type: ignore[assignment]
 
 
 class ResourceLimits:
@@ -37,11 +42,13 @@ class AgentSandbox:
         return self._sandboxes.get(agent_id)
 
     def apply_limits(self, agent_id: str, limits: ResourceLimits) -> None:
+        if _resource is None:
+            return
         try:
-            resource.setrlimit(resource.RLIMIT_CPU, (limits.cpu_time, limits.cpu_time))
+            _resource.setrlimit(_resource.RLIMIT_CPU, (limits.cpu_time, limits.cpu_time))
             mem_bytes = limits.memory_mb * 1024 * 1024
-            resource.setrlimit(resource.RLIMIT_AS, (mem_bytes, mem_bytes))
-        except (ValueError, resource.error) as e:
+            _resource.setrlimit(_resource.RLIMIT_AS, (mem_bytes, mem_bytes))
+        except (ValueError, _resource.error):
             pass
 
     def cleanup_all(self) -> None:
