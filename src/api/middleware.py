@@ -3,9 +3,17 @@
 import time
 import logging
 from typing import Callable
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.requests import Request
-from starlette.responses import Response
+
+try:
+    from starlette.middleware.base import BaseHTTPMiddleware
+    from starlette.requests import Request
+    from starlette.responses import Response
+except ImportError:  # pragma: no cover — starlette not installed in test env
+    BaseHTTPMiddleware = object  # type: ignore[assignment,misc]
+    Request = None  # type: ignore[assignment,misc]
+    Response = None  # type: ignore[assignment,misc]
+
+from .timeout_middleware import TimeoutMiddleware  # noqa: F401 — re-export
 
 logger = logging.getLogger(__name__)
 
