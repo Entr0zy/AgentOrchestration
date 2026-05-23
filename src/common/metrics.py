@@ -2,7 +2,7 @@
 
 import time
 from collections import defaultdict
-from typing import Dict, List
+from typing import Dict, List, Optional
 from threading import Lock
 
 
@@ -12,6 +12,10 @@ class MetricsCollector:
         self._counters: Dict[str, int] = defaultdict(int)
         self._gauges: Dict[str, float] = {}
         self._histograms: Dict[str, List[float]] = defaultdict(list)
+        # Per-histogram min/max tracked incrementally so snapshot() does not
+        # need to re-scan the full observation list under the lock.
+        self._histogram_min: Dict[str, float] = {}
+        self._histogram_max: Dict[str, float] = {}
         self._timers: Dict[str, float] = {}
 
     def increment(self, metric: str, value: int = 1) -> None:
@@ -23,8 +27,22 @@ class MetricsCollector:
             self._gauges[metric] = value
 
     def observe(self, metric: str, value: float) -> None:
+        """Record a single observation for a histogram metric.
+
+        Updates count, sum, min, and max incrementally so that snapshot()
+        can expose all four statistics without iterating the raw observation
+        list while holding the lock.
+        """
         with self._lock:
             self._histograms[metric].append(value)
+            if metric not in self._histogram_min:
+                self._histogram_min[metric] = value
+                self._histogram_max[metric] = value
+            else:
+                if value < self._histogram_min[metric]:
+                    self._histogram_min[metric] = value
+                if value > self._histogram_max[metric]:
+                    self._histogram_max[metric] = value
 
     def start_timer(self, metric: str) -> None:
         with self._lock:
@@ -34,17 +52,42 @@ class MetricsCollector:
         with self._lock:
             if metric in self._timers:
                 duration = time.time() - self._timers.pop(metric)
-                self.observe(metric, duration)
+                # Inline observe logic to avoid re-acquiring the lock
+                self._histograms[metric].append(duration)
+                if metric not in self._histogram_min:
+                    self._histogram_min[metric] = duration
+                    self._histogram_max[metric] = duration
+                else:
+                    if duration < self._histogram_min[metric]:
+                        self._histogram_min[metric] = duration
+                    if duration > self._histogram_max[metric]:
+                        self._histogram_max[metric] = duration
                 return duration
         return 0.0
 
     def snapshot(self) -> Dict:
+        """Return a point-in-time snapshot of all collected metrics.
+
+        Histogram entries now include ``min`` and ``max`` in addition to
+        ``count``, ``sum``, and ``avg``.  All five values are computed
+        without re-scanning raw observation lists (tracked incrementally).
+        """
         with self._lock:
+            histograms = {}
+            for k, v in self._histograms.items():
+                count = len(v)
+                total = sum(v)
+                histograms[k] = {
+                    "count": count,
+                    "sum": total,
+                    "avg": total / count if count else 0,
+                    "min": self._histogram_min.get(k),
+                    "max": self._histogram_max.get(k),
+                }
             return {
                 "counters": dict(self._counters),
                 "gauges": dict(self._gauges),
-                "histograms": {k: {"count": len(v), "sum": sum(v), "avg": sum(v) / len(v) if v else 0}
-                               for k, v in self._histograms.items()},
+                "histograms": histograms,
             }
 
 
@@ -64,7 +107,7 @@ metrics = MetricsCollector()
 
 # 2019-06-26T17:33:14 update
 
-# 2019-08-12T17:10:36 update
+# 2019-08-12T17:10:52 update
 
 # 2019-09-05T16:31:08 update
 
@@ -130,7 +173,7 @@ metrics = MetricsCollector()
 
 # 2023-01-26T20:15:04 update
 
-# 2023-02-01T10:10:52 update
+# 2023-02-01T10:10:36 update
 
 # 2023-05-04T11:13:12 update
 
@@ -142,9 +185,9 @@ metrics = MetricsCollector()
 
 # 2023-09-16T20:55:20 update
 
-# 2023-12-08T16:55:55 update
+# 2023-12-08T16:55:57 update
 
-# 2024-01-04T15:47:36 update
+# 2024-01-04T15:47:18 update
 
 # 2024-01-05T14:46:16 update
 
